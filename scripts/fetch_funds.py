@@ -8,13 +8,14 @@ from supabase import create_client
 
 CODES = ["400030", "022184", "000218"]
 BASE = "https://api.fund.eastmoney.com/f10/lsjz"
-PAGE_SIZE = 100
+PAGE_SIZE = 60
 UPSERT_BATCH_SIZE = 500
 
 
 def fetch(code):
     headers = {
-        "User-Agent": "Mozilla/5.0",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
         "Referer": f"https://fundf10.eastmoney.com/jjjz_{code}.html",
         "Accept": "application/json, text/plain, */*",
     }
@@ -34,19 +35,30 @@ def fetch(code):
                 "endDate": "",
                 "_": int(time.time() * 1000),
             }
-
             response = session.get(BASE, params=params, timeout=30)
             response.raise_for_status()
             result = response.json()
             payload = result.get("Data") or {}
+
+            if result.get("ErrCode") not in (None, 0, "0"):
+                raise RuntimeError(
+                    f"{code}: Eastmoney API error {result.get('ErrCode')}: "
+                    f"{result.get('ErrMsg')}"
+                )
+
             batch = payload.get("LSJZList") or []
 
             if page == 1:
-                raw_total = payload.get("TotalCount")
+                # Eastmoney returns TotalCount at the top level, alongside Data,
+                # not inside Data. Keep the nested fallback for response variants.
+                raw_total = result.get("TotalCount")
+                if raw_total is None:
+                    raw_total = payload.get("TotalCount")
                 if raw_total is None:
                     raise RuntimeError(
-                        f"{code}: API response has no Data.TotalCount; "
-                        "refusing to report an incomplete history as successful."
+                        f"{code}: API response has no TotalCount. "
+                        f"Top-level keys: {list(result.keys())}; "
+                        f"Data keys: {list(payload.keys())}"
                     )
                 total_count = int(raw_total)
                 total_pages = math.ceil(total_count / PAGE_SIZE) if total_count else 0
@@ -85,6 +97,8 @@ def fetch(code):
 
     if total_count and not rows:
         raise RuntimeError(f"{code}: API reported {total_count} rows but no valid NAV rows were parsed.")
+    if total_count is not None and len(rows) < total_count:
+        print(f"WARNING: {code}: API reported {total_count} rows, parsed {len(rows)} valid rows.")
     return rows
 
 
