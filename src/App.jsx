@@ -9,7 +9,99 @@ const FUNDS = [
   { code: "000218", name: "基金 000218" }
 ];
 const ACCOUNTS = ["理财通", "支付宝", "招行卡"];
+const NAV_PAGE_SIZE = 1000;
 const money = n => new Intl.NumberFormat("zh-CN", { style: "currency", currency: "CNY", maximumFractionDigits: 2 }).format(Number(n || 0));
+const percent = n => n == null || !Number.isFinite(n) ? "—" : `${n >= 0 ? "+" : ""}${(n * 100).toFixed(2)}%`;
+const dateUTC = value => new Date(`${value}T00:00:00Z`);
+const shiftDate = (value, days) => {
+  const d = dateUTC(value);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+};
+const shiftMonth = (value, months) => {
+  const d = dateUTC(value);
+  const day = d.getUTCDate();
+  d.setUTCDate(1);
+  d.setUTCMonth(d.getUTCMonth() + months);
+  const lastDay = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+  d.setUTCDate(Math.min(day, lastDay));
+  return d.toISOString().slice(0, 10);
+};
+const daysBetween = (a, b) => (dateUTC(b) - dateUTC(a)) / 86400000;
+
+function getPerformanceSeries(rows) {
+  const hasFullAccumulatedNav = rows.length > 0 && rows.every(row => Number(row.accumulated_nav) > 0);
+  return {
+    basis: hasFullAccumulatedNav ? "累计净值口径（含累计分红因素）" : "单位净值口径（未完整调整分红）",
+    values: rows.map(row => ({
+      ...row,
+      performanceNav: Number(hasFullAccumulatedNav ? row.accumulated_nav : row.unit_nav)
+    })).filter(row => row.performanceNav > 0)
+  };
+}
+
+function periodReturn(values, targetDate) {
+  if (values.length < 2) return null;
+  const latest = values[values.length - 1];
+  let baseline = null;
+  for (const row of values) {
+    if (row.nav_date <= targetDate) baseline = row;
+    else break;
+  }
+  if (!baseline || baseline.nav_date === latest.nav_date || baseline.performanceNav <= 0) return null;
+  return latest.performanceNav / baseline.performanceNav - 1;
+}
+
+function analyzeFund(rows) {
+  const { basis, values } = getPerformanceSeries(rows);
+  if (!values.length) return { basis, values, metrics: null };
+  const first = values[0];
+  const latest = values[values.length - 1];
+  const lastDate = latest.nav_date;
+  const ytdBaselineDate = `${lastDate.slice(0, 4)}-01-01`;
+  const elapsedDays = Math.max(1, daysBetween(first.nav_date, lastDate));
+  const totalReturn = latest.performanceNav / first.performanceNav - 1;
+  const annualized = elapsedDays >= 365
+    ? Math.pow(latest.performanceNav / first.performanceNav, 365.25 / elapsedDays) - 1
+    : null;
+
+  let peak = values[0].performanceNav;
+  let maxDrawdown = 0;
+  const dailyReturns = [];
+  for (let i = 0; i < values.length; i++) {
+    const value = values[i].performanceNav;
+    peak = Math.max(peak, value);
+    maxDrawdown = Math.min(maxDrawdown, value / peak - 1);
+    if (i > 0) {
+      const previous = values[i - 1].performanceNav;
+      if (previous > 0) dailyReturns.push(value / previous - 1);
+    }
+  }
+  const avg = dailyReturns.length ? dailyReturns.reduce((a, b) => a + b, 0) / dailyReturns.length : 0;
+  const variance = dailyReturns.length > 1
+    ? dailyReturns.reduce((sum, value) => sum + (value - avg) ** 2, 0) / (dailyReturns.length - 1)
+    : null;
+  const annualizedVolatility = variance == null ? null : Math.sqrt(variance) * Math.sqrt(250);
+
+  return {
+    basis,
+    values,
+    metrics: {
+      week: periodReturn(values, shiftDate(lastDate, -7)),
+      month: periodReturn(values, shiftMonth(lastDate, -1)),
+      ytd: periodReturn(values, ytdBaselineDate),
+      year: periodReturn(values, shiftDate(shiftMonth(lastDate, -12), 0)),
+      totalReturn,
+      annualized,
+      maxDrawdown,
+      annualizedVolatility,
+      latestDate: lastDate,
+      firstDate: first.nav_date,
+      latestUnitNav: Number(latest.unit_nav),
+      count: values.length
+    }
+  };
+}
 
 export default function App() {
   const [session, setSession] = useState(null);
@@ -22,6 +114,8 @@ export default function App() {
   const [month, setMonth] = useState(new Date().toISOString().slice(0, 7));
   const [balances, setBalances] = useState({ "理财通": "", "支付宝": "", "招行卡": "" });
   const [notice, setNotice] = useState("");
+  const [selectedFund, setSelectedFund] = useState("400030");
+  const [chartRange, setChartRange] = useState("1Y");
 
   useEffect(() => {
     if (!supabase) return;
@@ -32,12 +126,35 @@ export default function App() {
 
   async function loadData() {
     if (!supabase || !session) return;
-    const [s, n] = await Promise.all([
-      supabase.from("savings_snapshots").select("*").order("month", { ascending: false }),
-      supabase.from("fund_navs").select("*").in("fund_code", FUNDS.map(f => f.code)).order("nav_date", { ascending: true }).limit(1500)
-    ]);
-    if (!s.error) setSavings(s.data || []);
-    if (!n.error) setNavs(n.data || []);
+    setBusy(true);
+    const { data: savingsData, error: savingsError } = await supabase
+      .from("savings_snapshots").select("*").order("month", { ascending: false });
+
+    if (savingsError) setNotice(`储蓄数据读取失败：${savingsError.message}`);
+    else setSavings(savingsData || []);
+
+    // Supabase projects commonly cap a response at 1,000 rows. Page through
+    // the complete NAV table so the three funds' full histories are available.
+    let allNavs = [];
+    let offset = 0;
+    while (true) {
+      const { data, error } = await supabase
+        .from("fund_navs")
+        .select("fund_code,nav_date,unit_nav,accumulated_nav,daily_return")
+        .in("fund_code", FUNDS.map(f => f.code))
+        .order("nav_date", { ascending: true })
+        .range(offset, offset + NAV_PAGE_SIZE - 1);
+      if (error) {
+        setNotice(`基金数据读取失败：${error.message}`);
+        setBusy(false);
+        return;
+      }
+      allNavs = allNavs.concat(data || []);
+      if (!data || data.length < NAV_PAGE_SIZE) break;
+      offset += NAV_PAGE_SIZE;
+    }
+    setNavs(allNavs);
+    setBusy(false);
   }
   useEffect(() => { loadData(); }, [session]);
 
@@ -45,16 +162,24 @@ export default function App() {
   const total = monthRows.reduce((sum, x) => sum + Number(x.balance), 0);
   const latestNavs = FUNDS.map(f => {
     const rows = navs.filter(n => n.fund_code === f.code);
-    return { ...f, latest: rows.at(-1), rows };
+    const analysis = analyzeFund(rows);
+    return { ...f, latest: rows.at(-1), rows, analysis };
   });
+  const activeFund = latestNavs.find(f => f.code === selectedFund) || latestNavs[0];
+  const activeAnalysis = activeFund?.analysis;
   const chartData = useMemo(() => {
-    const grouped = {};
-    navs.forEach(n => {
-      grouped[n.nav_date] ||= { date: n.nav_date };
-      grouped[n.nav_date][n.fund_code] = Number(n.unit_nav);
-    });
-    return Object.values(grouped).slice(-90);
-  }, [navs]);
+    if (!activeAnalysis?.values?.length) return [];
+    const latestDate = activeAnalysis.values.at(-1).nav_date;
+    const cutoff = chartRange === "1M" ? shiftMonth(latestDate, -1)
+      : chartRange === "3M" ? shiftMonth(latestDate, -3)
+      : chartRange === "1Y" ? shiftMonth(latestDate, -12) : "0000-01-01";
+    const visible = activeAnalysis.values.filter(row => row.nav_date >= cutoff);
+    const start = visible[0]?.performanceNav || 1;
+    return visible.map(row => ({
+      date: row.nav_date,
+      indexedNav: Number((row.performanceNav / start * 100).toFixed(3))
+    }));
+  }, [activeAnalysis, chartRange]);
 
   async function signIn(e) {
     e.preventDefault(); setBusy(true); setNotice("");
@@ -92,12 +217,37 @@ export default function App() {
     <section className="hero"><p className="eyebrow">YOUR PRIVATE FINANCE DASHBOARD</p><h1>让每一份资产，<em>都有迹可循。</em></h1><p className="muted">记录储蓄变化，追踪基金净值，逐步建立自己的投资纪律。</p></section>
     <nav className="tabs">{[["overview","总览"],["savings","储蓄管理"],["funds","基金分析"]].map(([k,v])=><button className={tab===k?"active":""} onClick={()=>setTab(k)} key={k}>{v}</button>)}</nav>
     {notice && <div className="notice">{notice}</div>}
-    {tab==="overview" && <><div className="metrics"><Metric icon={<Wallet/>} label="本月储蓄余额" value={money(total)} hint={`${month} 月度快照`}/><Metric icon={<TrendingUp/>} label="跟踪基金" value="3 只" hint="历史净值自动更新后展示收益"/><Metric icon={<Landmark/>} label="已记录账户" value={`${monthRows.length} / 3`} hint="理财通 · 支付宝 · 招行卡"/></div><section className="panel"><div className="panel-head"><div><h2>基金净值走势</h2><p className="muted">最近 90 个有效净值日期；各基金净值量纲不同，建议在单只基金详情中比较收益。</p></div><button className="ghost" onClick={loadData}><RefreshCw size={15}/> 刷新</button></div><div className="chart"><ResponsiveContainer width="100%" height="100%"><LineChart data={chartData}><CartesianGrid strokeDasharray="3 3" stroke="#263247"/><XAxis dataKey="date" tick={{fill:"#8d9bb1",fontSize:11}} minTickGap={35}/><YAxis tick={{fill:"#8d9bb1",fontSize:11}}/><Tooltip contentStyle={{background:"#101a2b",border:"1px solid #263247",borderRadius:12}}/><Line dataKey="400030" name="400030" stroke="#75d6b0" dot={false}/><Line dataKey="022184" name="022184" stroke="#8ca8ff" dot={false}/><Line dataKey="000218" name="000218" stroke="#f2bd75" dot={false}/></LineChart></ResponsiveContainer></div></section></>}
+    {tab==="overview" && <><div className="metrics"><Metric icon={<Wallet/>} label="本月储蓄余额" value={money(total)} hint={`${month} 月度快照`}/><Metric icon={<TrendingUp/>} label="跟踪基金" value="3 只" hint="历史净值与区间收益持续更新"/><Metric icon={<Landmark/>} label="已记录账户" value={`${monthRows.length} / 3`} hint="理财通 · 支付宝 · 招行卡"/></div><section className="panel"><div className="panel-head"><div><h2>基金净值走势</h2><p className="muted">基金分析中可分别查看单只基金的完整历史与收益指标。</p></div><button className="ghost" onClick={()=>{setTab("funds");loadData();}}><TrendingUp size={15}/> 查看基金分析</button></div></section></>}
     {tab==="savings" && <section className="panel"><div className="panel-head"><div><h2>月度储蓄快照</h2><p className="muted">每月录入三个账户的月末余额。</p></div><input className="month" type="month" value={month} onChange={e=>setMonth(e.target.value)}/></div><form className="balance-form" onSubmit={saveSavings}>{ACCOUNTS.map(a=><label key={a}>{a}<input type="number" min="0" step="0.01" placeholder="请输入余额（元）" value={balances[a]} onChange={e=>setBalances({...balances,[a]:e.target.value})}/></label>)}<button className="primary" disabled={busy}><Plus size={16}/> 保存本月余额</button></form><div className="total-row"><span>本月合计</span><b>{money(total)}</b></div><div className="history"><h3>历史记录</h3>{savings.map(x=><div className="history-row" key={x.id}><span>{x.month} · {x.account}</span><b>{money(x.balance)}</b></div>)}</div></section>}
-    {tab==="funds" && <section className="fund-grid">{latestNavs.map(f=><article className="fund-card" key={f.code}><div className="fund-head"><span className="fund-symbol">{f.code}</span><span className="pill">净值跟踪</span></div><h3>{f.name}</h3><div className="fund-value">{f.latest ? Number(f.latest.unit_nav).toFixed(4) : "等待数据"}</div><p className="muted">{f.latest ? `最新净值日期：${f.latest.nav_date}` : "历史净值尚未导入"}</p><div className="fund-foot"><span>历史数据点</span><b>{f.rows.length}</b></div></article>)}</section>}
+    {tab==="funds" && <section className="fund-analysis">
+      <div className="fund-grid">{latestNavs.map(f=><article className="fund-card" key={f.code}><div className="fund-head"><span className="fund-symbol">{f.code}</span><span className="pill">净值跟踪</span></div><h3>{f.name}</h3><div className="fund-value">{f.latest ? Number(f.latest.unit_nav).toFixed(4) : "等待数据"}</div><p className="muted">{f.latest ? `最新净值日期：${f.latest.nav_date}` : "历史净值尚未导入"}</p><div className="fund-foot"><span>历史数据点</span><b>{f.rows.length.toLocaleString("zh-CN")}</b></div><div className="fund-card-return"><span>近一月</span><b className={f.analysis.metrics?.month >= 0 ? "positive" : "negative"}>{percent(f.analysis.metrics?.month)}</b></div><button className={selectedFund===f.code?"fund-select selected":"fund-select"} onClick={()=>setSelectedFund(f.code)}>{selectedFund===f.code?"正在查看":"查看详细分析"}</button></article>)}</div>
+      {activeFund && <section className="panel fund-detail">
+        <div className="panel-head"><div><p className="eyebrow">FUND PERFORMANCE</p><h2>{activeFund.name} · {activeFund.code}</h2><p className="muted">{activeAnalysis?.basis || "暂无净值数据"}；统计截止 {activeAnalysis?.metrics?.latestDate || "—"}</p></div><button className="ghost" onClick={loadData} disabled={busy}><RefreshCw size={15}/> {busy?"读取中":"刷新数据"}</button></div>
+        {activeAnalysis?.metrics ? <>
+          <div className="performance-grid">
+            <PerformanceMetric label="近一周" value={activeAnalysis.metrics.week}/>
+            <PerformanceMetric label="近一月" value={activeAnalysis.metrics.month}/>
+            <PerformanceMetric label="年初至今" value={activeAnalysis.metrics.ytd}/>
+            <PerformanceMetric label="近一年" value={activeAnalysis.metrics.year}/>
+            <PerformanceMetric label="数据区间累计" value={activeAnalysis.metrics.totalReturn}/>
+            <PerformanceMetric label="年化收益率" value={activeAnalysis.metrics.annualized}/>
+            <PerformanceMetric label="最大回撤" value={activeAnalysis.metrics.maxDrawdown} inverse/>
+            <PerformanceMetric label="年化波动率" value={activeAnalysis.metrics.annualizedVolatility}/>
+          </div>
+          <div className="chart-section-head"><div><h3>历史收益走势</h3><p className="muted">区间起点归一化为 100，反映区间涨跌幅，不同基金可横向比较。</p></div><div className="range-switch">{[["1M","1个月"],["3M","3个月"],["1Y","1年"],["ALL","全部"]].map(([key,label])=><button key={key} className={chartRange===key?"active":""} onClick={()=>setChartRange(key)}>{label}</button>)}</div></div>
+          <div className="chart"><ResponsiveContainer width="100%" height="100%"><LineChart data={chartData}><CartesianGrid strokeDasharray="3 3" stroke="#263247"/><XAxis dataKey="date" tick={{fill:"#8d9bb1",fontSize:11}} minTickGap={35}/><YAxis tick={{fill:"#8d9bb1",fontSize:11}} domain={["auto","auto"]}/><Tooltip contentStyle={{background:"#101a2b",border:"1px solid #263247",borderRadius:12}} formatter={value=>[`${Number(value).toFixed(2)}`,"区间指数"]}/><Line type="monotone" dataKey="indexedNav" name="区间指数" stroke="#75d6b0" dot={false} strokeWidth={2}/></LineChart></ResponsiveContainer></div>
+          <div className="data-footnote">数据区间：{activeAnalysis.metrics.firstDate} 至 {activeAnalysis.metrics.latestDate} · {activeAnalysis.metrics.count.toLocaleString("zh-CN")} 个有效净值点。年化收益按实际日历天数折算；年化波动率按每日收益率标准差 × √250 估算。基金净值表现不等于个人持仓收益。</div>
+        </> : <p className="muted">暂时没有足够的净值数据用于计算。</p>}
+      </section>}
+    </section>}
     <footer>My Wealth · 个人使用 · 数据仅供记录与分析，不构成投资建议</footer>
   </main>;
 }
 
 function Metric({icon,label,value,hint}) { return <article className="metric"><div className="metric-icon">{icon}</div><p>{label}</p><strong>{value}</strong><small>{hint}</small></article>; }
+function PerformanceMetric({label,value,inverse=false}) {
+  const valid = value != null && Number.isFinite(value);
+  const positive = valid && (inverse ? value >= 0 : value >= 0);
+  return <article className="performance-metric"><span>{label}</span><strong className={!valid?"neutral":positive?"positive":"negative"}>{percent(value)}</strong></article>;
+}
 function DashboardPreview(){return <div className="metrics"><Metric icon={<Wallet/>} label="储蓄账户" value="3 个" hint="理财通 · 支付宝 · 招行卡"/><Metric icon={<TrendingUp/>} label="跟踪基金" value="3 只" hint="周度 / 月度收益分析"/><Metric icon={<Landmark/>} label="数据策略" value="历史留存" hint="净值更新与收益计算"/></div>;}
