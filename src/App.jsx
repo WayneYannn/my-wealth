@@ -4,9 +4,9 @@ import { LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianG
 import { supabase } from "./lib/supabase";
 
 const FUNDS = [
-  { code: "400030", name: "基金 400030" },
-  { code: "022184", name: "基金 022184" },
-  { code: "000218", name: "基金 000218" }
+  { code: "400030", name: "东方添益债券", category: "债券型 · 长债", profile: "中长期债券" },
+  { code: "022184", name: "富国全球科技互联网股票(QDII)C", category: "QDII · 全球科技股票", profile: "海外科技主题股票" },
+  { code: "000218", name: "国泰黄金ETF联接A", category: "黄金指数 · 商品主题", profile: "跟踪黄金资产的 ETF 联接基金" }
 ];
 const ACCOUNTS = ["理财通", "支付宝", "招行卡"];
 const NAV_PAGE_SIZE = 1000;
@@ -31,6 +31,31 @@ const daysBetween = (a, b) => (dateUTC(b) - dateUTC(a)) / 86400000;
 
 function hasDailyReturn(row) {
   return row.daily_return != null && Number.isFinite(Number(row.daily_return));
+}
+
+// When Eastmoney omits JZZZL, reconstruct the day's total return from the
+// change in cumulative NAV. Cumulative NAV changes by the unit-NAV movement
+// plus any distribution made on that date, so this preserves cash dividends.
+// Never infer a return if either cumulative NAV or the prior unit NAV is absent.
+function fillMissingDailyReturns(rows) {
+  let inferredCount = 0;
+  const normalized = rows.map((row, index) => {
+    if (hasDailyReturn(row) || index === 0) return row;
+    const previous = rows[index - 1];
+    const previousUnit = Number(previous.unit_nav);
+    const previousAccumulated = Number(previous.accumulated_nav);
+    const currentAccumulated = Number(row.accumulated_nav);
+    if (
+      !Number.isFinite(previousUnit) || previousUnit <= 0 ||
+      !Number.isFinite(previousAccumulated) ||
+      !Number.isFinite(currentAccumulated)
+    ) return row;
+    const inferred = ((previousUnit + currentAccumulated - previousAccumulated) / previousUnit - 1) * 100;
+    if (!Number.isFinite(inferred)) return row;
+    inferredCount += 1;
+    return { ...row, daily_return: inferred, daily_return_inferred: true };
+  });
+  return { rows: normalized, inferredCount };
 }
 
 function compoundReturns(rows) {
@@ -167,9 +192,11 @@ export default function App() {
   const monthRows = savings.filter(x => String(x.month).startsWith(month));
   const total = monthRows.reduce((sum, x) => sum + Number(x.balance), 0);
   const latestNavs = FUNDS.map(f => {
-    const rows = navs.filter(n => n.fund_code === f.code);
+    const rawRows = navs.filter(n => n.fund_code === f.code);
+    const filled = fillMissingDailyReturns(rawRows);
+    const rows = filled.rows;
     const analysis = analyzeFund(rows);
-    return { ...f, latest: rows.at(-1), rows, analysis };
+    return { ...f, latest: rows.at(-1), rows, analysis, inferredCount: filled.inferredCount };
   });
   const activeFund = latestNavs.find(f => f.code === selectedFund) || latestNavs[0];
   const activeAnalysis = activeFund?.analysis;
@@ -222,9 +249,9 @@ export default function App() {
     {tab==="overview" && <><div className="metrics"><Metric icon={<Wallet/>} label="本月储蓄余额" value={money(total)} hint={`${month} 月度快照`}/><Metric icon={<TrendingUp/>} label="跟踪基金" value="3 只" hint="历史净值与区间收益持续更新"/><Metric icon={<Landmark/>} label="已记录账户" value={`${monthRows.length} / 3`} hint="理财通 · 支付宝 · 招行卡"/></div><section className="panel"><div className="panel-head"><div><h2>基金净值走势</h2><p className="muted">基金分析中可分别查看单只基金的完整历史与收益指标。</p></div><button className="ghost" onClick={()=>{setTab("funds");loadData();}}><TrendingUp size={15}/> 查看基金分析</button></div></section></>}
     {tab==="savings" && <section className="panel"><div className="panel-head"><div><h2>月度储蓄快照</h2><p className="muted">每月录入三个账户的月末余额。</p></div><input className="month" type="month" value={month} onChange={e=>setMonth(e.target.value)}/></div><form className="balance-form" onSubmit={saveSavings}>{ACCOUNTS.map(a=><label key={a}>{a}<input type="number" min="0" step="0.01" placeholder="请输入余额（元）" value={balances[a]} onChange={e=>setBalances({...balances,[a]:e.target.value})}/></label>)}<button className="primary" disabled={busy}><Plus size={16}/> 保存本月余额</button></form><div className="total-row"><span>本月合计</span><b>{money(total)}</b></div><div className="history"><h3>历史记录</h3>{savings.map(x=><div className="history-row" key={x.id}><span>{x.month} · {x.account}</span><b>{money(x.balance)}</b></div>)}</div></section>}
     {tab==="funds" && <section className="fund-analysis">
-      <div className="fund-grid">{latestNavs.map(f=><article className="fund-card" key={f.code}><div className="fund-head"><span className="fund-symbol">{f.code}</span><span className="pill">净值跟踪</span></div><h3>{f.name}</h3><div className="fund-value">{f.latest ? Number(f.latest.unit_nav).toFixed(4) : "等待数据"}</div><p className="muted">{f.latest ? `最新净值日期：${f.latest.nav_date}` : "历史净值尚未导入"}</p><div className="fund-foot"><span>历史数据点</span><b>{f.rows.length.toLocaleString("zh-CN")}</b></div><div className="fund-card-return"><span>近一月</span><b className={f.analysis.metrics?.month >= 0 ? "positive" : "negative"}>{percent(f.analysis.metrics?.month)}</b></div><button className={selectedFund===f.code?"fund-select selected":"fund-select"} onClick={()=>setSelectedFund(f.code)}>{selectedFund===f.code?"正在查看":"查看详细分析"}</button></article>)}</div>
+      <div className="fund-grid">{latestNavs.map(f=><article className="fund-card" key={f.code}><div className="fund-head"><span className="fund-symbol">{f.code}</span><span className="pill">{f.category}</span></div><h3>{f.name}</h3><p className="muted fund-profile">{f.profile}</p><div className="fund-value">{f.latest ? Number(f.latest.unit_nav).toFixed(4) : "等待数据"}</div><p className="muted">{f.latest ? `最新净值日期：${f.latest.nav_date}` : "历史净值尚未导入"}</p><div className="fund-foot"><span>历史数据点</span><b>{f.rows.length.toLocaleString("zh-CN")}</b></div><div className="fund-card-return"><span>近一月</span><b className={f.analysis.metrics?.month >= 0 ? "positive" : "negative"}>{percent(f.analysis.metrics?.month)}</b></div><button className={selectedFund===f.code?"fund-select selected":"fund-select"} onClick={()=>setSelectedFund(f.code)}>{selectedFund===f.code?"正在查看":"查看详细分析"}</button></article>)}</div>
       {activeFund && <section className="panel fund-detail">
-        <div className="panel-head"><div><p className="eyebrow">FUND PERFORMANCE</p><h2>{activeFund.name} · {activeFund.code}</h2><p className="muted">{activeAnalysis?.basis || "暂无净值数据"} 统计截止：{activeAnalysis?.metrics?.latestDate || "—"}</p></div><button className="ghost" onClick={loadData} disabled={busy}><RefreshCw size={15}/> {busy?"读取中":"刷新数据"}</button></div>
+        <div className="panel-head"><div><p className="eyebrow">FUND PERFORMANCE</p><h2>{activeFund.name} · {activeFund.code}</h2><p className="muted">{activeAnalysis?.basis || "暂无净值数据"} 统计截止：{activeAnalysis?.metrics?.latestDate || "—"}</p><p className="muted">基金分类：{activeFund.category}；缺失日涨幅补算 {activeFund.inferredCount} 条</p></div><button className="ghost" onClick={loadData} disabled={busy}><RefreshCw size={15}/> {busy?"读取中":"刷新数据"}</button></div>
         {activeAnalysis?.metrics ? <>
           <div className="performance-grid">
             <PerformanceMetric label="近一周" value={activeAnalysis.metrics.week}/>
@@ -237,7 +264,7 @@ export default function App() {
           </div>
           <div className="chart-section-head"><div><h3>历史收益走势</h3><p className="muted">图表从所选区间的起点 100 开始，展示之后实际涨跌；不是基金净值金额。</p></div><div className="range-switch">{[["1M","1个月"],["3M","3个月"],["1Y","1年"],["ALL","全部"]].map(([key,label])=><button key={key} className={chartRange===key?"active":""} onClick={()=>setChartRange(key)}>{label}</button>)}</div></div>
           {chartResult.complete ? <div className="chart"><ResponsiveContainer width="100%" height="100%"><LineChart data={chartData}><CartesianGrid strokeDasharray="3 3" stroke="#263247"/><XAxis dataKey="date" tick={{fill:"#8d9bb1",fontSize:11}} minTickGap={35}/><YAxis tick={{fill:"#8d9bb1",fontSize:11}} domain={["auto","auto"]}/><Tooltip contentStyle={{background:"#101a2b",border:"1px solid #263247",borderRadius:12}} formatter={value=>[`${Number(value).toFixed(2)}`,"区间指数"]}/><Line type="monotone" dataKey="indexedNav" name="区间指数" stroke="#75d6b0" dot={false} strokeWidth={2}/></LineChart></ResponsiveContainer></div> : <div className="method-note">所选走势图区间内存在缺失的每日涨跌幅，因此暂不绘制这段收益曲线；其他数据完整的区间仍可正常查看。</div>}
-          <div className="data-footnote">数据区间：{activeAnalysis.metrics.firstDate} 至 {activeAnalysis.metrics.latestDate}，共 {activeAnalysis.metrics.count.toLocaleString("zh-CN")} 个交易日净值记录。近一周、近一月和近一年均以截止日前对应日期为参照，取当日或之前最近一个有净值的交易日作为起点，再把之后每日涨跌幅连续相乘。计算以数据源提供的每日涨跌幅为准；如果数据源没有完整反映某次分红，仍需补充分红数据，不能把当前结果说成已完整包含所有分红。年化收益只是把整个数据区间的收益折算成年化后的参考数字，不代表实际每年都能获得这个收益。以上是基金本身的表现，不是你的个人账户收益；个人实际赚亏还需结合买入卖出、持有份额、费用和分红记录计算。</div>
+          <div className="data-footnote">数据区间：{activeAnalysis.metrics.firstDate} 至 {activeAnalysis.metrics.latestDate}，共 {activeAnalysis.metrics.count.toLocaleString("zh-CN")} 个交易日净值记录。原始每日涨跌幅缺失时，仅在前后累计净值及前一交易日单位净值齐全的情况下，按“前一日单位净值 + 当日累计净值变动”反推当日含分红收益；无法可靠反推的日期仍标记为数据不足。当前基金有 {activeFund.inferredCount} 条此类补算记录。近一周、近一月和近一年均以截止日前对应日期为参照，取当日或之前最近一个有净值的交易日作为起点，再把之后每日涨跌幅连续相乘。计算以数据源提供的每日涨跌幅为准；如果数据源没有完整反映某次分红，仍需补充分红数据，不能把当前结果说成已完整包含所有分红。年化收益只是把整个数据区间的收益折算成年化后的参考数字，不代表实际每年都能获得这个收益。以上是基金本身的表现，不是你的个人账户收益；个人实际赚亏还需结合买入卖出、持有份额、费用和分红记录计算。</div>
         </> : <div className="method-note"><p>{activeAnalysis?.basis || "暂时没有足够的净值数据用于计算。"}</p><p>为避免用不完整数据得出误导性结果，当前暂不计算收益。请稍后刷新数据。</p></div>}
       </section>}
     </section>}
@@ -250,6 +277,6 @@ function PerformanceMetric({label,value,inverse=false,neutralValue=false}) {
   const valid = value != null && Number.isFinite(value);
   const positive = valid && (inverse ? value >= 0 : value >= 0);
   const tone = !valid || neutralValue ? "neutral" : positive ? "positive" : "negative";
-  return <article className="performance-metric"><span>{label}</span><strong className={tone}>{percent(value)}</strong></article>;
+  return <article className="performance-metric"><span>{label}</span><strong className={tone}>{valid ? percent(value) : "数据不足"}</strong></article>;
 }
 function DashboardPreview(){return <div className="metrics"><Metric icon={<Wallet/>} label="储蓄账户" value="3 个" hint="理财通 · 支付宝 · 招行卡"/><Metric icon={<TrendingUp/>} label="跟踪基金" value="3 只" hint="周度 / 月度收益分析"/><Metric icon={<Landmark/>} label="数据策略" value="历史留存" hint="净值更新与收益计算"/></div>;}
