@@ -142,6 +142,7 @@ export default function App() {
         .from("fund_navs")
         .select("fund_code,nav_date,unit_nav,accumulated_nav,daily_return")
         .in("fund_code", FUNDS.map(f => f.code))
+        .order("fund_code", { ascending: true })
         .order("nav_date", { ascending: true })
         .range(offset, offset + NAV_PAGE_SIZE - 1);
       if (error) {
@@ -232,7 +233,7 @@ export default function App() {
             <PerformanceMetric label="数据区间累计" value={activeAnalysis.metrics.totalReturn}/>
             <PerformanceMetric label="年化收益率" value={activeAnalysis.metrics.annualized}/>
             <PerformanceMetric label="最大回撤" value={activeAnalysis.metrics.maxDrawdown} inverse/>
-            <PerformanceMetric label="年化波动率" value={activeAnalysis.metrics.annualizedVolatility}/>
+            <PerformanceMetric label="年化波动率" value={activeAnalysis.metrics.annualizedVolatility} neutralValue/>
           </div>
           <div className="chart-section-head"><div><h3>历史收益走势</h3><p className="muted">区间起点归一化为 100，反映区间涨跌幅，不同基金可横向比较。</p></div><div className="range-switch">{[["1M","1个月"],["3M","3个月"],["1Y","1年"],["ALL","全部"]].map(([key,label])=><button key={key} className={chartRange===key?"active":""} onClick={()=>setChartRange(key)}>{label}</button>)}</div></div>
           <div className="chart"><ResponsiveContainer width="100%" height="100%"><LineChart data={chartData}><CartesianGrid strokeDasharray="3 3" stroke="#263247"/><XAxis dataKey="date" tick={{fill:"#8d9bb1",fontSize:11}} minTickGap={35}/><YAxis tick={{fill:"#8d9bb1",fontSize:11}} domain={["auto","auto"]}/><Tooltip contentStyle={{background:"#101a2b",border:"1px solid #263247",borderRadius:12}} formatter={value=>[`${Number(value).toFixed(2)}`,"区间指数"]}/><Line type="monotone" dataKey="indexedNav" name="区间指数" stroke="#75d6b0" dot={false} strokeWidth={2}/></LineChart></ResponsiveContainer></div>
@@ -245,9 +246,10 @@ export default function App() {
 }
 
 function Metric({icon,label,value,hint}) { return <article className="metric"><div className="metric-icon">{icon}</div><p>{label}</p><strong>{value}</strong><small>{hint}</small></article>; }
-function PerformanceMetric({label,value,inverse=false}) {
+function PerformanceMetric({label,value,inverse=false,neutralValue=false}) {
   const valid = value != null && Number.isFinite(value);
   const positive = valid && (inverse ? value >= 0 : value >= 0);
-  return <article className="performance-metric"><span>{label}</span><strong className={!valid?"neutral":positive?"positive":"negative"}>{percent(value)}</strong></article>;
+  const tone = !valid || neutralValue ? "neutral" : positive ? "positive" : "negative";
+  return <article className="performance-metric"><span>{label}</span><strong className={tone}>{percent(value)}</strong></article>;
 }
 function DashboardPreview(){return <div className="metrics"><Metric icon={<Wallet/>} label="储蓄账户" value="3 个" hint="理财通 · 支付宝 · 招行卡"/><Metric icon={<TrendingUp/>} label="跟踪基金" value="3 只" hint="周度 / 月度收益分析"/><Metric icon={<Landmark/>} label="数据策略" value="历史留存" hint="净值更新与收益计算"/></div>;}
