@@ -172,7 +172,7 @@ export default function App() {
       const savedHoldings = holdingsData || [];
       setHoldings(savedHoldings);
       setHoldingDrafts(Object.fromEntries(savedHoldings.map(row => [row.fund_code, {
-        shares: String(row.shares), cost_basis: String(row.cost_basis), as_of_date: row.as_of_date
+        shares: String(row.shares)
       }])));
     }
 
@@ -239,7 +239,7 @@ export default function App() {
   function updateHoldingDraft(code, field, value) {
     setHoldingDrafts(current => ({
       ...current,
-      [code]: { ...(current[code] || { shares: "", cost_basis: "", as_of_date: new Date().toISOString().slice(0, 10) }), [field]: value }
+      [code]: { ...(current[code] || { shares: "" }), [field]: value }
     }));
   }
 
@@ -248,13 +248,21 @@ export default function App() {
     if (!supabase || !session) return;
     const draft = holdingDrafts[fund.code] || {};
     const shares = Number(draft.shares);
-    const costBasis = Number(draft.cost_basis);
-    if (!Number.isFinite(shares) || shares <= 0 || !Number.isFinite(costBasis) || costBasis < 0 || !draft.as_of_date) {
-      setNotice("请填写大于 0 的持有份额、非负的持仓成本和持仓日期。");
+    const latestNav = latestNavs.find(row => row.code === fund.code)?.latest;
+    if (!Number.isFinite(shares) || shares <= 0 || !latestNav || !Number.isFinite(Number(latestNav.unit_nav))) {
+      setNotice("请填写大于 0 的持有份额，并确认该基金已有最新净值数据。");
       return;
     }
     setBusy(true); setNotice("");
-    const record = { user_id: session.user.id, fund_code: fund.code, shares, cost_basis: costBasis, as_of_date: draft.as_of_date };
+    const baselineNav = Number(latestNav.unit_nav);
+    const record = {
+      user_id: session.user.id,
+      fund_code: fund.code,
+      shares,
+      baseline_nav: baselineNav,
+      baseline_value: shares * baselineNav,
+      as_of_date: latestNav.nav_date
+    };
     const { data, error } = await supabase.from("fund_holdings")
       .upsert(record, { onConflict: "user_id,fund_code" }).select().single();
     if (error) setNotice(`持仓保存失败：${error.message}`);
@@ -306,36 +314,36 @@ export default function App() {
     {tab==="savings" && <section className="panel"><div className="panel-head"><div><h2>月度储蓄快照</h2><p className="muted">每月录入三个账户的月末余额。</p></div><input className="month" type="month" value={month} onChange={e=>setMonth(e.target.value)}/></div><form className="balance-form" onSubmit={saveSavings}>{ACCOUNTS.map(a=><label key={a}>{a}<input type="number" min="0" step="0.01" placeholder="请输入余额（元）" value={balances[a]} onChange={e=>setBalances({...balances,[a]:e.target.value})}/></label>)}<button className="primary" disabled={busy}><Plus size={16}/> 保存本月余额</button></form><div className="total-row"><span>本月合计</span><b>{money(total)}</b></div><div className="history"><h3>历史记录</h3>{savings.map(x=><div className="history-row" key={x.id}><span>{x.month} · {x.account}</span><b>{money(x.balance)}</b></div>)}</div></section>}
     {tab==="holdings" && <section className="fund-analysis">
       <section className="panel">
-        <div className="panel-head"><div><h2>当前基金持仓</h2><p className="muted">录入当前持有份额和这部分持仓对应的总成本。系统使用最近一个交易日的单位净值估算当前市值。</p></div><button className="ghost" onClick={loadData} disabled={busy}><RefreshCw size={15}/> {busy?"读取中":"刷新数据"}</button></div>
+        <div className="panel-head"><div><h2>当前基金持仓</h2><p className="muted">只需录入当前持有份额。保存时系统按最近一个交易日的单位净值计算起始市值，从这个时点开始跟踪后续盈亏。</p></div><button className="ghost" onClick={loadData} disabled={busy}><RefreshCw size={15}/> {busy?"读取中":"刷新数据"}</button></div>
         <div className="holding-grid">{FUNDS.map(fund => {
           const saved = holdings.find(row => row.fund_code === fund.code);
-          const draft = holdingDrafts[fund.code] || { shares: "", cost_basis: "", as_of_date: new Date().toISOString().slice(0, 10) };
+          const draft = holdingDrafts[fund.code] || { shares: saved ? String(saved.shares) : "" };
           const nav = latestNavs.find(row => row.code === fund.code)?.latest;
-          const shares = Number(saved?.shares || 0);
-          const cost = Number(saved?.cost_basis || 0);
-          const marketValue = nav && saved ? shares * Number(nav.unit_nav) : null;
-          const profit = marketValue == null ? null : marketValue - cost;
-          const profitRate = cost > 0 && profit != null ? profit / cost : null;
+          const draftShares = Number(draft.shares);
+          const previewValue = nav && Number.isFinite(draftShares) && draftShares > 0 ? draftShares * Number(nav.unit_nav) : null;
+          const hasBaseline = saved && Number(saved.baseline_nav) > 0 && Number(saved.baseline_value) >= 0;
+          const currentValue = nav && saved ? Number(saved.shares) * Number(nav.unit_nav) : null;
+          const profit = hasBaseline && currentValue != null ? currentValue - Number(saved.baseline_value) : null;
+          const profitRate = hasBaseline && Number(saved.baseline_value) > 0 && profit != null ? profit / Number(saved.baseline_value) : null;
           return <article className="fund-card holding-card" key={fund.code}>
             <div className="fund-head"><span className="fund-symbol">{fund.code}</span><span className="pill">{fund.category}</span></div>
             <h3>{fund.name}</h3>
             <div className="holding-summary">
-              <div><span>当前市值估算</span><b>{marketValue == null ? "尚未录入" : money(marketValue)}</b></div>
-              <div><span>持仓浮动盈亏</span><b className={profit == null ? "neutral" : profit >= 0 ? "positive" : "negative"}>{profit == null ? "—" : money(profit)}</b></div>
-              <div><span>持仓收益率</span><b className={profitRate == null ? "neutral" : profitRate >= 0 ? "positive" : "negative"}>{profitRate == null ? "—" : percent(profitRate)}</b></div>
+              <div><span>当前持仓市值</span><b>{currentValue == null ? "尚未录入" : money(currentValue)}</b></div>
+              <div><span>持仓以来盈亏</span><b className={profit == null ? "neutral" : profit >= 0 ? "positive" : "negative"}>{profit == null ? (saved ? "需重新建立基准" : "—") : money(profit)}</b></div>
+              <div><span>持仓以来收益率</span><b className={profitRate == null ? "neutral" : profitRate >= 0 ? "positive" : "negative"}>{profitRate == null ? "—" : percent(profitRate)}</b></div>
               <div><span>最新单位净值</span><b>{nav ? Number(nav.unit_nav).toFixed(4) : "等待净值"}</b></div>
             </div>
             <form className="holding-form" onSubmit={event => saveHolding(fund, event)}>
-              <label>当前持有份额（份）<input type="number" min="0.000001" step="0.000001" value={draft.shares} onChange={event => updateHoldingDraft(fund.code, "shares", event.target.value)} placeholder="例如 1250.500000" required /></label>
-              <label>当前持仓总成本（元）<input type="number" min="0" step="0.01" value={draft.cost_basis} onChange={event => updateHoldingDraft(fund.code, "cost_basis", event.target.value)} placeholder="买入成本扣除已卖出部分后的剩余成本" required /></label>
-              <label>持仓数据日期<input type="date" value={draft.as_of_date || ""} onChange={event => updateHoldingDraft(fund.code, "as_of_date", event.target.value)} required /></label>
-              <div className="holding-actions"><button className="primary" disabled={busy}><Plus size={15}/> 保存持仓</button>{saved && <button type="button" className="ghost" onClick={() => deleteHolding(fund)} disabled={busy}>删除记录</button>}</div>
+              <label>当前持有份额（份）<input type="number" min="0.000001" step="0.000001" value={draft.shares || ""} onChange={event => updateHoldingDraft(fund.code, "shares", event.target.value)} placeholder="例如 1250.500000" required /></label>
+              <div className="holding-preview"><span>按最新净值估算的当前市值</span><b>{previewValue == null ? "输入份额后自动计算" : money(previewValue)}</b><small>{nav ? `单位净值 ${Number(nav.unit_nav).toFixed(4)} · 净值日期 ${nav.nav_date}` : "暂无可用净值"}</small></div>
+              <div className="holding-actions"><button className="primary" disabled={busy || !nav}><Plus size={15}/> {saved ? "保存并重设跟踪起点" : "保存并开始跟踪"}</button>{saved && <button type="button" className="ghost" onClick={() => deleteHolding(fund)} disabled={busy}>删除记录</button>}</div>
             </form>
-            {saved && <p className="muted holding-date">已保存记录：{saved.as_of_date}。市值按最新净值 {nav?.nav_date || "—"} 估算。</p>}
+            {saved && <p className="muted holding-date">{hasBaseline ? `跟踪起点：${saved.as_of_date} · 起始净值 ${Number(saved.baseline_nav).toFixed(4)} · 起始市值 ${money(saved.baseline_value)}` : "这是旧版持仓记录，请重新保存份额以建立新的收益跟踪起点。"}</p>}
           </article>;
         })}</div>
       </section>
-      <div className="method-note"><p><b>当前阶段的计算范围</b></p><p>这是从当前持仓开始建立的基准记录，不会自动还原过去的已实现盈亏、历史买卖或现金分红。浮动盈亏 = 当前份额 × 最新单位净值 − 当前持仓总成本；收益率 = 浮动盈亏 ÷ 当前持仓总成本。该口径暂不包含未单独录入的费用、分红及历史赎回影响。持仓数据日期与基金净值日期可能不同，请尽量录入同一时点的份额和成本。</p></div>
+      <div className="method-note"><p><b>收益计算说明</b></p><p>保存持仓时，以最近一个交易日的单位净值作为起始净值，起始市值 = 当前份额 × 起始净值。之后持仓以来盈亏 = 当前份额 × 最新单位净值 − 起始市值；持仓以来收益率 = 持仓以来盈亏 ÷ 起始市值。每次重新保存份额都会重设跟踪起点。当前版本按单位净值变化计算，尚未把现金分红、追加买入、赎回和费用纳入个人收益；发生这些情况时，需要后续增加相应记录，才能准确反映完整账户收益。</p></div>
     </section>}
     {tab==="funds" && <section className="fund-analysis">
       <div className="fund-grid">{latestNavs.map(f=><article className="fund-card" key={f.code}><div className="fund-head"><span className="fund-symbol">{f.code}</span><span className="pill">{f.category}</span></div><h3>{f.name}</h3><p className="muted fund-profile">{f.profile}</p><div className="fund-value">{f.latest ? Number(f.latest.unit_nav).toFixed(4) : "等待数据"}</div><p className="muted">{f.latest ? `最新净值日期：${f.latest.nav_date}` : "历史净值尚未导入"}</p><div className="fund-foot"><span>历史数据点</span><b>{f.rows.length.toLocaleString("zh-CN")}</b></div><div className="fund-card-return"><span>近一月</span><b className={f.analysis.metrics?.month >= 0 ? "positive" : "negative"}>{percent(f.analysis.metrics?.month)}</b></div><button className={selectedFund===f.code?"fund-select selected":"fund-select"} onClick={()=>setSelectedFund(f.code)}>{selectedFund===f.code?"正在查看":"查看详细分析"}</button></article>)}</div>
