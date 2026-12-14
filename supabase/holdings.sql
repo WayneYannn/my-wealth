@@ -5,6 +5,7 @@ create table if not exists public.fund_holdings (
   user_id uuid not null references auth.users(id) on delete cascade,
   fund_code text not null check (fund_code in ('400030','022184','000218')),
   shares numeric(24,8) not null check (shares > 0),
+  cost_basis numeric(14,2), -- legacy nullable column; no longer used by the holdings tracker
   baseline_nav numeric(14,6),
   baseline_value numeric(18,2),
   as_of_date date not null,
