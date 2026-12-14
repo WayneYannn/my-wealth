@@ -141,6 +141,8 @@ export default function App() {
   const [tab, setTab] = useState("overview");
   const [savings, setSavings] = useState([]);
   const [navs, setNavs] = useState([]);
+  const [holdings, setHoldings] = useState([]);
+  const [holdingDrafts, setHoldingDrafts] = useState({});
   const [month, setMonth] = useState(new Date().toISOString().slice(0, 7));
   const [balances, setBalances] = useState({ "理财通": "", "支付宝": "", "招行卡": "" });
   const [notice, setNotice] = useState("");
@@ -162,6 +164,17 @@ export default function App() {
 
     if (savingsError) setNotice(`储蓄数据读取失败：${savingsError.message}`);
     else setSavings(savingsData || []);
+
+    const { data: holdingsData, error: holdingsError } = await supabase
+      .from("fund_holdings").select("*").order("fund_code", { ascending: true });
+    if (holdingsError) setNotice(`持仓数据读取失败：${holdingsError.message}`);
+    else {
+      const savedHoldings = holdingsData || [];
+      setHoldings(savedHoldings);
+      setHoldingDrafts(Object.fromEntries(savedHoldings.map(row => [row.fund_code, {
+        shares: String(row.shares), cost_basis: String(row.cost_basis), as_of_date: row.as_of_date
+      }])));
+    }
 
     // Supabase projects commonly cap a response at 1,000 rows. Page through
     // the complete NAV table so the three funds' full histories are available.
@@ -223,6 +236,49 @@ export default function App() {
     setNotice(error ? error.message : "注册请求已提交。如启用了邮箱验证，请先查收验证邮件。");
     setBusy(false);
   }
+  function updateHoldingDraft(code, field, value) {
+    setHoldingDrafts(current => ({
+      ...current,
+      [code]: { ...(current[code] || { shares: "", cost_basis: "", as_of_date: new Date().toISOString().slice(0, 10) }), [field]: value }
+    }));
+  }
+
+  async function saveHolding(fund, e) {
+    e.preventDefault();
+    if (!supabase || !session) return;
+    const draft = holdingDrafts[fund.code] || {};
+    const shares = Number(draft.shares);
+    const costBasis = Number(draft.cost_basis);
+    if (!Number.isFinite(shares) || shares <= 0 || !Number.isFinite(costBasis) || costBasis < 0 || !draft.as_of_date) {
+      setNotice("请填写大于 0 的持有份额、非负的持仓成本和持仓日期。");
+      return;
+    }
+    setBusy(true); setNotice("");
+    const record = { user_id: session.user.id, fund_code: fund.code, shares, cost_basis: costBasis, as_of_date: draft.as_of_date };
+    const { data, error } = await supabase.from("fund_holdings")
+      .upsert(record, { onConflict: "user_id,fund_code" }).select().single();
+    if (error) setNotice(`持仓保存失败：${error.message}`);
+    else {
+      setHoldings(current => [...current.filter(row => row.fund_code !== fund.code), data]);
+      setNotice(`${fund.name} 持仓已保存。`);
+    }
+    setBusy(false);
+  }
+
+  async function deleteHolding(fund) {
+    if (!supabase || !session) return;
+    setBusy(true); setNotice("");
+    const { error } = await supabase.from("fund_holdings").delete()
+      .eq("user_id", session.user.id).eq("fund_code", fund.code);
+    if (error) setNotice(`删除持仓失败：${error.message}`);
+    else {
+      setHoldings(current => current.filter(row => row.fund_code !== fund.code));
+      setHoldingDrafts(current => { const next = { ...current }; delete next[fund.code]; return next; });
+      setNotice(`${fund.name} 持仓记录已删除。`);
+    }
+    setBusy(false);
+  }
+
   async function saveSavings(e) {
     e.preventDefault();
     if (!supabase || !session) return;
@@ -244,10 +300,43 @@ export default function App() {
   return <main className="shell">
     <header className="top"><div className="brand"><div className="logo"><Wallet /></div><div><b>My Wealth</b><small>个人财富管理系统</small></div></div><div className="user"><span>{session.user.email}</span><button className="icon-btn" onClick={()=>supabase.auth.signOut()} title="退出"><LogOut size={17}/></button></div></header>
     <section className="hero"><p className="eyebrow">YOUR PRIVATE FINANCE DASHBOARD</p><h1>让每一份资产，<em>都有迹可循。</em></h1><p className="muted">记录储蓄变化，追踪基金净值，逐步建立自己的投资纪律。</p></section>
-    <nav className="tabs">{[["overview","总览"],["savings","储蓄管理"],["funds","基金分析"]].map(([k,v])=><button className={tab===k?"active":""} onClick={()=>setTab(k)} key={k}>{v}</button>)}</nav>
+    <nav className="tabs">{[["overview","总览"],["savings","储蓄管理"],["funds","基金分析"],["holdings","基金持仓"]].map(([k,v])=><button className={tab===k?"active":""} onClick={()=>setTab(k)} key={k}>{v}</button>)}</nav>
     {notice && <div className="notice">{notice}</div>}
     {tab==="overview" && <><div className="metrics"><Metric icon={<Wallet/>} label="本月储蓄余额" value={money(total)} hint={`${month} 月度快照`}/><Metric icon={<TrendingUp/>} label="跟踪基金" value="3 只" hint="历史净值与区间收益持续更新"/><Metric icon={<Landmark/>} label="已记录账户" value={`${monthRows.length} / 3`} hint="理财通 · 支付宝 · 招行卡"/></div><section className="panel"><div className="panel-head"><div><h2>基金净值走势</h2><p className="muted">基金分析中可分别查看单只基金的完整历史与收益指标。</p></div><button className="ghost" onClick={()=>{setTab("funds");loadData();}}><TrendingUp size={15}/> 查看基金分析</button></div></section></>}
     {tab==="savings" && <section className="panel"><div className="panel-head"><div><h2>月度储蓄快照</h2><p className="muted">每月录入三个账户的月末余额。</p></div><input className="month" type="month" value={month} onChange={e=>setMonth(e.target.value)}/></div><form className="balance-form" onSubmit={saveSavings}>{ACCOUNTS.map(a=><label key={a}>{a}<input type="number" min="0" step="0.01" placeholder="请输入余额（元）" value={balances[a]} onChange={e=>setBalances({...balances,[a]:e.target.value})}/></label>)}<button className="primary" disabled={busy}><Plus size={16}/> 保存本月余额</button></form><div className="total-row"><span>本月合计</span><b>{money(total)}</b></div><div className="history"><h3>历史记录</h3>{savings.map(x=><div className="history-row" key={x.id}><span>{x.month} · {x.account}</span><b>{money(x.balance)}</b></div>)}</div></section>}
+    {tab==="holdings" && <section className="fund-analysis">
+      <section className="panel">
+        <div className="panel-head"><div><h2>当前基金持仓</h2><p className="muted">录入当前持有份额和这部分持仓对应的总成本。系统使用最近一个交易日的单位净值估算当前市值。</p></div><button className="ghost" onClick={loadData} disabled={busy}><RefreshCw size={15}/> {busy?"读取中":"刷新数据"}</button></div>
+        <div className="holding-grid">{FUNDS.map(fund => {
+          const saved = holdings.find(row => row.fund_code === fund.code);
+          const draft = holdingDrafts[fund.code] || { shares: "", cost_basis: "", as_of_date: new Date().toISOString().slice(0, 10) };
+          const nav = latestNavs.find(row => row.code === fund.code)?.latest;
+          const shares = Number(saved?.shares || 0);
+          const cost = Number(saved?.cost_basis || 0);
+          const marketValue = nav && saved ? shares * Number(nav.unit_nav) : null;
+          const profit = marketValue == null ? null : marketValue - cost;
+          const profitRate = cost > 0 && profit != null ? profit / cost : null;
+          return <article className="fund-card holding-card" key={fund.code}>
+            <div className="fund-head"><span className="fund-symbol">{fund.code}</span><span className="pill">{fund.category}</span></div>
+            <h3>{fund.name}</h3>
+            <div className="holding-summary">
+              <div><span>当前市值估算</span><b>{marketValue == null ? "尚未录入" : money(marketValue)}</b></div>
+              <div><span>持仓浮动盈亏</span><b className={profit == null ? "neutral" : profit >= 0 ? "positive" : "negative"}>{profit == null ? "—" : money(profit)}</b></div>
+              <div><span>持仓收益率</span><b className={profitRate == null ? "neutral" : profitRate >= 0 ? "positive" : "negative"}>{profitRate == null ? "—" : percent(profitRate)}</b></div>
+              <div><span>最新单位净值</span><b>{nav ? Number(nav.unit_nav).toFixed(4) : "等待净值"}</b></div>
+            </div>
+            <form className="holding-form" onSubmit={event => saveHolding(fund, event)}>
+              <label>当前持有份额（份）<input type="number" min="0.000001" step="0.000001" value={draft.shares} onChange={event => updateHoldingDraft(fund.code, "shares", event.target.value)} placeholder="例如 1250.500000" required /></label>
+              <label>当前持仓总成本（元）<input type="number" min="0" step="0.01" value={draft.cost_basis} onChange={event => updateHoldingDraft(fund.code, "cost_basis", event.target.value)} placeholder="买入成本扣除已卖出部分后的剩余成本" required /></label>
+              <label>持仓数据日期<input type="date" value={draft.as_of_date || ""} onChange={event => updateHoldingDraft(fund.code, "as_of_date", event.target.value)} required /></label>
+              <div className="holding-actions"><button className="primary" disabled={busy}><Plus size={15}/> 保存持仓</button>{saved && <button type="button" className="ghost" onClick={() => deleteHolding(fund)} disabled={busy}>删除记录</button>}</div>
+            </form>
+            {saved && <p className="muted holding-date">已保存记录：{saved.as_of_date}。市值按最新净值 {nav?.nav_date || "—"} 估算。</p>}
+          </article>;
+        })}</div>
+      </section>
+      <div className="method-note"><p><b>当前阶段的计算范围</b></p><p>这是从当前持仓开始建立的基准记录，不会自动还原过去的已实现盈亏、历史买卖或现金分红。浮动盈亏 = 当前份额 × 最新单位净值 − 当前持仓总成本；收益率 = 浮动盈亏 ÷ 当前持仓总成本。该口径暂不包含未单独录入的费用、分红及历史赎回影响。持仓数据日期与基金净值日期可能不同，请尽量录入同一时点的份额和成本。</p></div>
+    </section>}
     {tab==="funds" && <section className="fund-analysis">
       <div className="fund-grid">{latestNavs.map(f=><article className="fund-card" key={f.code}><div className="fund-head"><span className="fund-symbol">{f.code}</span><span className="pill">{f.category}</span></div><h3>{f.name}</h3><p className="muted fund-profile">{f.profile}</p><div className="fund-value">{f.latest ? Number(f.latest.unit_nav).toFixed(4) : "等待数据"}</div><p className="muted">{f.latest ? `最新净值日期：${f.latest.nav_date}` : "历史净值尚未导入"}</p><div className="fund-foot"><span>历史数据点</span><b>{f.rows.length.toLocaleString("zh-CN")}</b></div><div className="fund-card-return"><span>近一月</span><b className={f.analysis.metrics?.month >= 0 ? "positive" : "negative"}>{percent(f.analysis.metrics?.month)}</b></div><button className={selectedFund===f.code?"fund-select selected":"fund-select"} onClick={()=>setSelectedFund(f.code)}>{selectedFund===f.code?"正在查看":"查看详细分析"}</button></article>)}</div>
       {activeFund && <section className="panel fund-detail">
