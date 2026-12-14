@@ -41,7 +41,7 @@ export default function App() {
   }
   useEffect(() => { loadData(); }, [session]);
 
-  const monthRows = savings.filter(x => x.month === month);
+  const monthRows = savings.filter(x => String(x.month).startsWith(month));
   const total = monthRows.reduce((sum, x) => sum + Number(x.balance), 0);
   const latestNavs = FUNDS.map(f => {
     const rows = navs.filter(n => n.fund_code === f.code);
@@ -74,7 +74,7 @@ export default function App() {
     if (!supabase || !session) return;
     setBusy(true); setNotice("");
     const rows = ACCOUNTS.map(account => ({
-      user_id: session.user.id, month, account,
+      user_id: session.user.id, month: `${month}-01`, account,
       balance: Number(balances[account] || 0)
     }));
     const { error } = await supabase.from("savings_snapshots").upsert(rows, { onConflict: "user_id,month,account" });
