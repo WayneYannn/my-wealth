@@ -83,17 +83,11 @@ function analyzeFund(rows) {
 
   let peak = values[0].performanceNav;
   let maxDrawdown = 0;
-  const dailyReturns = [];
-  for (let i = 0; i < values.length; i++) {
-    const value = values[i].performanceNav;
+  for (const row of values) {
+    const value = row.performanceNav;
     peak = Math.max(peak, value);
     maxDrawdown = Math.min(maxDrawdown, value / peak - 1);
-    if (i > 0) {
-      const previous = values[i - 1].performanceNav;
-      if (previous > 0) dailyReturns.push(value / previous - 1);
-    }
   }
-  const avg = dailyReturns.length ? dailyReturns.reduce((a, b) => a + b, 0) / dailyReturns.length : 0;
   return {
     basis,
     values,
@@ -246,7 +240,7 @@ export default function App() {
           </div>
           <div className="chart-section-head"><div><h3>历史收益走势</h3><p className="muted">图表从所选区间的起点 100 开始，展示之后实际涨跌；不是基金净值金额。</p></div><div className="range-switch">{[["1M","1个月"],["3M","3个月"],["1Y","1年"],["ALL","全部"]].map(([key,label])=><button key={key} className={chartRange===key?"active":""} onClick={()=>setChartRange(key)}>{label}</button>)}</div></div>
           <div className="chart"><ResponsiveContainer width="100%" height="100%"><LineChart data={chartData}><CartesianGrid strokeDasharray="3 3" stroke="#263247"/><XAxis dataKey="date" tick={{fill:"#8d9bb1",fontSize:11}} minTickGap={35}/><YAxis tick={{fill:"#8d9bb1",fontSize:11}} domain={["auto","auto"]}/><Tooltip contentStyle={{background:"#101a2b",border:"1px solid #263247",borderRadius:12}} formatter={value=>[`${Number(value).toFixed(2)}`,"区间指数"]}/><Line type="monotone" dataKey="indexedNav" name="区间指数" stroke="#75d6b0" dot={false} strokeWidth={2}/></LineChart></ResponsiveContainer></div>
-          <div className="data-footnote">数据区间：{activeAnalysis.metrics.firstDate} 至 {activeAnalysis.metrics.latestDate}，共 {activeAnalysis.metrics.count.toLocaleString("zh-CN")} 个交易日净值记录。近一周、近一月和近一年均以截止日前对应日期为参照，取当日或之前最近一个有净值的交易日作为起点，再把之后每日涨跌幅连续相乘。年化收益只是把整个数据区间的收益折算成年化后的参考数字，不代表实际每年都能获得这个收益。以上是基金本身的表现，不是你的个人账户收益；个人实际赚亏还需结合买入卖出、持有份额、费用和分红记录计算。</div>
+          <div className="data-footnote">数据区间：{activeAnalysis.metrics.firstDate} 至 {activeAnalysis.metrics.latestDate}，共 {activeAnalysis.metrics.count.toLocaleString("zh-CN")} 个交易日净值记录。近一周、近一月和近一年均以截止日前对应日期为参照，取当日或之前最近一个有净值的交易日作为起点，再把之后每日涨跌幅连续相乘。计算以数据源提供的每日涨跌幅为准；如果数据源没有完整反映某次分红，仍需补充分红数据，不能把当前结果说成已完整包含所有分红。年化收益只是把整个数据区间的收益折算成年化后的参考数字，不代表实际每年都能获得这个收益。以上是基金本身的表现，不是你的个人账户收益；个人实际赚亏还需结合买入卖出、持有份额、费用和分红记录计算。</div>
         </> : <div className="method-note"><p>{activeAnalysis?.basis || "暂时没有足够的净值数据用于计算。"}</p><p>为避免用不完整数据得出误导性结果，当前暂不计算收益。请稍后刷新数据。</p></div>}
       </section>}
     </section>}
