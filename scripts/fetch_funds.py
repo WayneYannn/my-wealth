@@ -1,41 +1,112 @@
-"""Daily fund NAV ingestion. Public data endpoint may change; validate and monitor runs."""
-import os, time, requests
+"""Fetch complete historical fund NAV data and upsert it into Supabase."""
+import math
+import os
+import time
+import requests
 from datetime import datetime
 from supabase import create_client
 
 CODES = ["400030", "022184", "000218"]
 BASE = "https://api.fund.eastmoney.com/f10/lsjz"
+PAGE_SIZE = 100
+UPSERT_BATCH_SIZE = 500
+
 
 def fetch(code):
-    headers = {"User-Agent": "Mozilla/5.0", "Referer": f"https://fund.eastmoney.com/{code}.html", "Accept": "application/json, text/plain, */*"}
-    rows, page = [], 1
-    while page <= 20:
-        params = {"fundCode": code, "pageIndex": page, "pageSize": 100, "startDate": "", "endDate": "", "_": int(time.time()*1000)}
-        response = requests.get(BASE, params=params, headers=headers, timeout=25)
-        response.raise_for_status()
-        payload = response.json().get("Data") or {}
-        batch = payload.get("LSJZList") or []
-        if not batch: break
-        for item in batch:
-            date, nav = item.get("FSRQ"), item.get("DWJZ")
-            if not date or not nav: continue
-            try:
-                rows.append({"fund_code": code, "nav_date": datetime.strptime(date, "%Y-%m-%d").date().isoformat(),
-                    "unit_nav": float(nav), "accumulated_nav": float(item["LJJZ"]) if item.get("LJJZ") else None,
-                    "daily_return": float(item["JZZZL"]) if item.get("JZZZL") else None, "source": "eastmoney"})
-            except (ValueError, TypeError): continue
-        if page * 100 >= int(payload.get("TotalCount") or 0): break
-        page += 1
-        time.sleep(0.25)
+    headers = {
+        "User-Agent": "Mozilla/5.0",
+        "Referer": f"https://fundf10.eastmoney.com/jjjz_{code}.html",
+        "Accept": "application/json, text/plain, */*",
+    }
+    rows = []
+    total_count = None
+    total_pages = None
+
+    with requests.Session() as session:
+        session.headers.update(headers)
+        page = 1
+        while total_pages is None or page <= total_pages:
+            params = {
+                "fundCode": code,
+                "pageIndex": page,
+                "pageSize": PAGE_SIZE,
+                "startDate": "",
+                "endDate": "",
+                "_": int(time.time() * 1000),
+            }
+
+            response = session.get(BASE, params=params, timeout=30)
+            response.raise_for_status()
+            result = response.json()
+            payload = result.get("Data") or {}
+            batch = payload.get("LSJZList") or []
+
+            if page == 1:
+                raw_total = payload.get("TotalCount")
+                if raw_total is None:
+                    raise RuntimeError(
+                        f"{code}: API response has no Data.TotalCount; "
+                        "refusing to report an incomplete history as successful."
+                    )
+                total_count = int(raw_total)
+                total_pages = math.ceil(total_count / PAGE_SIZE) if total_count else 0
+                print(f"{code}: API reports {total_count} historical NAV rows "
+                      f"across {total_pages} pages")
+
+            if not batch:
+                if page <= total_pages:
+                    raise RuntimeError(
+                        f"{code}: page {page}/{total_pages} is empty before "
+                        "the reported history is complete."
+                    )
+                break
+
+            for item in batch:
+                date, nav = item.get("FSRQ"), item.get("DWJZ")
+                if not date or not nav:
+                    continue
+                try:
+                    rows.append({
+                        "fund_code": code,
+                        "nav_date": datetime.strptime(date, "%Y-%m-%d").date().isoformat(),
+                        "unit_nav": float(nav),
+                        "accumulated_nav": float(item["LJJZ"]) if item.get("LJJZ") else None,
+                        "daily_return": float(item["JZZZL"]) if item.get("JZZZL") else None,
+                        "source": "eastmoney",
+                    })
+                except (ValueError, TypeError):
+                    continue
+
+            print(f"{code}: fetched page {page}/{total_pages}, "
+                  f"{len(rows)} valid rows so far")
+            page += 1
+            if page <= total_pages:
+                time.sleep(0.35)
+
+    if total_count and not rows:
+        raise RuntimeError(f"{code}: API reported {total_count} rows but no valid NAV rows were parsed.")
     return rows
+
 
 def main():
     url, key = os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"]
     db = create_client(url, key)
+
     for code in CODES:
         data = fetch(code)
-        if data: db.table("fund_navs").upsert(data, on_conflict="fund_code,nav_date").execute()
-        print(f"{code}: upserted {len(data)} NAV rows")
+        for start in range(0, len(data), UPSERT_BATCH_SIZE):
+            batch = data[start:start + UPSERT_BATCH_SIZE]
+            db.table("fund_navs").upsert(
+                batch, on_conflict="fund_code,nav_date"
+            ).execute()
+        dates = [row["nav_date"] for row in data]
+        print(
+            f"{code}: upserted {len(data)} NAV rows; "
+            f"date range {min(dates) if dates else 'N/A'} to "
+            f"{max(dates) if dates else 'N/A'}"
+        )
         time.sleep(1)
 
-if __name__ == "__main__": main()
+
+if __name__ == "__main__":
+    main()
