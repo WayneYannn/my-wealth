@@ -8,7 +8,7 @@ from supabase import create_client
 
 CODES = ["400030", "022184", "000218"]
 BASE = "https://api.fund.eastmoney.com/f10/lsjz"
-PAGE_SIZE = 60
+PAGE_SIZE = 20
 UPSERT_BATCH_SIZE = 500
 
 
@@ -97,8 +97,16 @@ def fetch(code):
 
     if total_count and not rows:
         raise RuntimeError(f"{code}: API reported {total_count} rows but no valid NAV rows were parsed.")
-    if total_count is not None and len(rows) < total_count:
-        print(f"WARNING: {code}: API reported {total_count} rows, parsed {len(rows)} valid rows.")
+
+    # The endpoint caps responses at 20 rows even when a larger pageSize is requested.
+    # Fail closed if the number of unique dates does not match the API total.
+    unique_dates = {row["nav_date"] for row in rows}
+    if total_count is not None and len(unique_dates) != total_count:
+        raise RuntimeError(
+            f"{code}: incomplete history: API reports {total_count} rows, "
+            f"but only {len(unique_dates)} unique NAV dates were parsed. "
+            "Nothing for this fund was uploaded; check pagination/API response."
+        )
     return rows
 
 
