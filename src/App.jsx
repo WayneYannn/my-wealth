@@ -29,80 +29,81 @@ const shiftMonth = (value, months) => {
 };
 const daysBetween = (a, b) => (dateUTC(b) - dateUTC(a)) / 86400000;
 
-function getPerformanceSeries(rows) {
-  // Eastmoney JZZZL is expressed in percentage points: 0.12 means +0.12%.
-  // Compound each reported daily change. Never divide accumulated NAV values:
-  // accumulated NAV includes past cash distributions and is not a return index.
-  const hasCompleteDailyReturns = rows.length > 1 &&
-    rows.slice(1).every(row => row.daily_return != null && Number.isFinite(Number(row.daily_return)));
-  if (hasCompleteDailyReturns) {
-    let index = 1;
-    const values = rows.map((row, i) => {
-      if (i > 0) index *= 1 + Number(row.daily_return) / 100;
-      return { ...row, performanceNav: index };
-    });
-    return {
-      basis: "计算口径：将每日涨跌幅逐日连乘；不直接用累计净值计算收益。",
-      values,
-      complete: true
-    };
-  }
-
-  // Do not silently substitute a different method when daily-return data is missing.
-  return {
-    basis: "数据不完整：部分交易日缺少日涨跌幅，暂不展示区间收益。",
-    values: [],
-    complete: false
-  };
+function hasDailyReturn(row) {
+  return row.daily_return != null && Number.isFinite(Number(row.daily_return));
 }
 
-function periodReturn(values, targetDate) {
-  if (values.length < 2) return null;
-  const latest = values[values.length - 1];
-  let baseline = null;
-  for (const row of values) {
-    if (row.nav_date <= targetDate) baseline = row;
+function compoundReturns(rows) {
+  if (!rows.length || !rows.every(hasDailyReturn)) return null;
+  return rows.reduce((result, row) => result * (1 + Number(row.daily_return) / 100), 1) - 1;
+}
+
+function periodReturn(rows, targetDate) {
+  if (rows.length < 2) return null;
+  let baselineIndex = -1;
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i].nav_date <= targetDate) baselineIndex = i;
     else break;
   }
-  if (!baseline || baseline.nav_date === latest.nav_date || baseline.performanceNav <= 0) return null;
-  return latest.performanceNav / baseline.performanceNav - 1;
+  if (baselineIndex < 0 || baselineIndex === rows.length - 1) return null;
+  return compoundReturns(rows.slice(baselineIndex + 1));
+}
+
+function buildIndexedSeries(rows, cutoff) {
+  if (rows.length < 2) return { values: [], complete: false };
+  let baselineIndex = -1;
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i].nav_date <= cutoff) baselineIndex = i;
+    else break;
+  }
+  if (baselineIndex < 0) baselineIndex = 0;
+  const changes = rows.slice(baselineIndex + 1);
+  if (!changes.length || !changes.every(hasDailyReturn)) return { values: [], complete: false };
+  let index = 100;
+  const values = [{ date: rows[baselineIndex].nav_date, indexedNav: 100 }];
+  for (const row of changes) {
+    index *= 1 + Number(row.daily_return) / 100;
+    values.push({ date: row.nav_date, indexedNav: Number(index.toFixed(3)) });
+  }
+  return { values, complete: true };
 }
 
 function analyzeFund(rows) {
-  const { basis, values } = getPerformanceSeries(rows);
-  if (!values.length) return { basis, values, metrics: null };
-  const first = values[0];
-  const latest = values[values.length - 1];
+  if (!rows.length) return { basis: "暂无净值数据", values: [], metrics: null };
+  const latest = rows[rows.length - 1];
+  const first = rows[0];
   const lastDate = latest.nav_date;
-  const ytdBaselineDate = `${lastDate.slice(0, 4)}-01-01`;
-  const elapsedDays = Math.max(1, daysBetween(first.nav_date, lastDate));
-  const totalReturn = latest.performanceNav / first.performanceNav - 1;
-  const annualized = elapsedDays >= 365
-    ? Math.pow(latest.performanceNav / first.performanceNav, 365.25 / elapsedDays) - 1
-    : null;
-
-  let peak = values[0].performanceNav;
-  let maxDrawdown = 0;
-  for (const row of values) {
-    const value = row.performanceNav;
-    peak = Math.max(peak, value);
-    maxDrawdown = Math.min(maxDrawdown, value / peak - 1);
+  const fullPeriodReturn = compoundReturns(rows.slice(1));
+  let maxDrawdown = null;
+  if (fullPeriodReturn != null) {
+    let index = 1;
+    let peak = 1;
+    maxDrawdown = 0;
+    for (const row of rows.slice(1)) {
+      index *= 1 + Number(row.daily_return) / 100;
+      peak = Math.max(peak, index);
+      maxDrawdown = Math.min(maxDrawdown, index / peak - 1);
+    }
   }
+  const elapsedDays = Math.max(1, daysBetween(first.nav_date, lastDate));
+  const annualized = fullPeriodReturn != null && elapsedDays >= 365
+    ? Math.pow(1 + fullPeriodReturn, 365.25 / elapsedDays) - 1
+    : null;
   return {
-    basis,
-    values,
+    basis: "按统计区间逐日连乘每日涨跌幅；某区间缺少数据时，仅该区间不显示收益。",
+    values: rows,
     metrics: {
-      week: periodReturn(values, shiftDate(lastDate, -7)),
-      month: periodReturn(values, shiftMonth(lastDate, -1)),
-      ytd: periodReturn(values, ytdBaselineDate),
-      year: periodReturn(values, shiftDate(shiftMonth(lastDate, -12), 0)),
-      totalReturn,
+      week: periodReturn(rows, shiftDate(lastDate, -7)),
+      month: periodReturn(rows, shiftMonth(lastDate, -1)),
+      ytd: periodReturn(rows, `${lastDate.slice(0, 4)}-01-01`),
+      year: periodReturn(rows, shiftMonth(lastDate, -12)),
+      totalReturn: fullPeriodReturn,
       annualized,
       maxDrawdown,
       latestDate: lastDate,
       firstDate: first.nav_date,
       latestUnitNav: Number(latest.unit_nav),
-      count: values.length
+      count: rows.length
     }
   };
 }
@@ -172,19 +173,15 @@ export default function App() {
   });
   const activeFund = latestNavs.find(f => f.code === selectedFund) || latestNavs[0];
   const activeAnalysis = activeFund?.analysis;
-  const chartData = useMemo(() => {
-    if (!activeAnalysis?.values?.length) return [];
-    const latestDate = activeAnalysis.values.at(-1).nav_date;
+  const chartResult = useMemo(() => {
+    if (!activeFund?.rows?.length) return { values: [], complete: false };
+    const latestDate = activeFund.rows.at(-1).nav_date;
     const cutoff = chartRange === "1M" ? shiftMonth(latestDate, -1)
       : chartRange === "3M" ? shiftMonth(latestDate, -3)
-      : chartRange === "1Y" ? shiftMonth(latestDate, -12) : "0000-01-01";
-    const visible = activeAnalysis.values.filter(row => row.nav_date >= cutoff);
-    const start = visible[0]?.performanceNav || 1;
-    return visible.map(row => ({
-      date: row.nav_date,
-      indexedNav: Number((row.performanceNav / start * 100).toFixed(3))
-    }));
-  }, [activeAnalysis, chartRange]);
+      : chartRange === "1Y" ? shiftMonth(latestDate, -12) : activeFund.rows[0].nav_date;
+    return buildIndexedSeries(activeFund.rows, cutoff);
+  }, [activeFund, chartRange]);
+  const chartData = chartResult.values;
 
   async function signIn(e) {
     e.preventDefault(); setBusy(true); setNotice("");
@@ -239,7 +236,7 @@ export default function App() {
             <PerformanceMetric label="最大回撤" value={activeAnalysis.metrics.maxDrawdown} inverse/>
           </div>
           <div className="chart-section-head"><div><h3>历史收益走势</h3><p className="muted">图表从所选区间的起点 100 开始，展示之后实际涨跌；不是基金净值金额。</p></div><div className="range-switch">{[["1M","1个月"],["3M","3个月"],["1Y","1年"],["ALL","全部"]].map(([key,label])=><button key={key} className={chartRange===key?"active":""} onClick={()=>setChartRange(key)}>{label}</button>)}</div></div>
-          <div className="chart"><ResponsiveContainer width="100%" height="100%"><LineChart data={chartData}><CartesianGrid strokeDasharray="3 3" stroke="#263247"/><XAxis dataKey="date" tick={{fill:"#8d9bb1",fontSize:11}} minTickGap={35}/><YAxis tick={{fill:"#8d9bb1",fontSize:11}} domain={["auto","auto"]}/><Tooltip contentStyle={{background:"#101a2b",border:"1px solid #263247",borderRadius:12}} formatter={value=>[`${Number(value).toFixed(2)}`,"区间指数"]}/><Line type="monotone" dataKey="indexedNav" name="区间指数" stroke="#75d6b0" dot={false} strokeWidth={2}/></LineChart></ResponsiveContainer></div>
+          {chartResult.complete ? <div className="chart"><ResponsiveContainer width="100%" height="100%"><LineChart data={chartData}><CartesianGrid strokeDasharray="3 3" stroke="#263247"/><XAxis dataKey="date" tick={{fill:"#8d9bb1",fontSize:11}} minTickGap={35}/><YAxis tick={{fill:"#8d9bb1",fontSize:11}} domain={["auto","auto"]}/><Tooltip contentStyle={{background:"#101a2b",border:"1px solid #263247",borderRadius:12}} formatter={value=>[`${Number(value).toFixed(2)}`,"区间指数"]}/><Line type="monotone" dataKey="indexedNav" name="区间指数" stroke="#75d6b0" dot={false} strokeWidth={2}/></LineChart></ResponsiveContainer></div> : <div className="method-note">所选走势图区间内存在缺失的每日涨跌幅，因此暂不绘制这段收益曲线；其他数据完整的区间仍可正常查看。</div>}
           <div className="data-footnote">数据区间：{activeAnalysis.metrics.firstDate} 至 {activeAnalysis.metrics.latestDate}，共 {activeAnalysis.metrics.count.toLocaleString("zh-CN")} 个交易日净值记录。近一周、近一月和近一年均以截止日前对应日期为参照，取当日或之前最近一个有净值的交易日作为起点，再把之后每日涨跌幅连续相乘。计算以数据源提供的每日涨跌幅为准；如果数据源没有完整反映某次分红，仍需补充分红数据，不能把当前结果说成已完整包含所有分红。年化收益只是把整个数据区间的收益折算成年化后的参考数字，不代表实际每年都能获得这个收益。以上是基金本身的表现，不是你的个人账户收益；个人实际赚亏还需结合买入卖出、持有份额、费用和分红记录计算。</div>
         </> : <div className="method-note"><p>{activeAnalysis?.basis || "暂时没有足够的净值数据用于计算。"}</p><p>为避免用不完整数据得出误导性结果，当前暂不计算收益。请稍后刷新数据。</p></div>}
       </section>}
