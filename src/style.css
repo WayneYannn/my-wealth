@@ -42,3 +42,7 @@
 .holding-actions{display:flex;gap:9px;flex-wrap:wrap}
 .holding-date{margin:12px 0 0}
 @media(max-width:720px){.holding-grid{grid-template-columns:1fr}}
+
+.holding-preview{display:flex;flex-direction:column;gap:7px;padding:13px;background:#0b1524;border:1px solid #294158;border-radius:10px}
+.holding-preview span,.holding-preview small{font-size:11px;color:#91a0b5}
+.holding-preview b{font-size:19px;color:#75d6b0}
