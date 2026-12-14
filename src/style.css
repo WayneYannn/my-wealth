@@ -29,3 +29,16 @@
 .method-note{background:#0b1524;border:1px solid #3b3440;border-radius:12px;padding:15px 17px;color:#b9c4d3;font-size:12px;line-height:1.8}
 .method-note p{margin:0}
 .method-note p+p{margin-top:6px;color:#8d9bb1}
+
+/* Current fund holdings */
+.holding-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-top:22px}
+.holding-card h3{margin:18px 0}
+.holding-summary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:12px 0 18px}
+.holding-summary>div{display:flex;flex-direction:column;gap:7px;padding:12px;background:#0b1524;border:1px solid #1d2c40;border-radius:10px;min-width:0}
+.holding-summary span{font-size:11px;color:#91a0b5}
+.holding-summary b{font-size:16px;overflow-wrap:anywhere}
+.holding-form{display:grid;gap:12px}
+.holding-form label{display:grid;gap:7px;color:#aab8ca;font-size:12px}
+.holding-actions{display:flex;gap:9px;flex-wrap:wrap}
+.holding-date{margin:12px 0 0}
+@media(max-width:720px){.holding-grid{grid-template-columns:1fr}}
