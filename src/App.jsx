@@ -30,12 +30,31 @@ const shiftMonth = (value, months) => {
 const daysBetween = (a, b) => (dateUTC(b) - dateUTC(a)) / 86400000;
 
 function getPerformanceSeries(rows) {
-  const hasFullAccumulatedNav = rows.length > 0 && rows.every(row => Number(row.accumulated_nav) > 0);
+  // Eastmoney JZZZL is a percentage value (for example, 0.12 means 0.12%).
+  // Compound daily returns to build a reinvested-return index. Do not divide
+  // accumulated NAV values: accumulated NAV adds historical cash distributions
+  // to unit NAV and its ratio is not a valid percentage return.
+  const hasCompleteDailyReturns = rows.length > 1 &&
+    rows.slice(1).every(row => row.daily_return != null && Number.isFinite(Number(row.daily_return)));
+  if (hasCompleteDailyReturns) {
+    let index = 1;
+    const values = rows.map((row, i) => {
+      if (i > 0) index *= 1 + Number(row.daily_return) / 100;
+      return { ...row, performanceNav: index };
+    });
+    return {
+      basis: "日涨幅连乘口径（东方财富历史日增长率；分红影响按来源日涨幅处理）",
+      values
+    };
+  }
+
+  // If the source's daily-return series is incomplete, avoid pretending that
+  // accumulated NAV is a total-return index. Fall back to unit NAV and label it.
   return {
-    basis: hasFullAccumulatedNav ? "累计净值口径（含累计分红因素）" : "单位净值口径（未完整调整分红）",
+    basis: "单位净值口径（部分日涨幅缺失，分红影响可能未完整反映）",
     values: rows.map(row => ({
       ...row,
-      performanceNav: Number(hasFullAccumulatedNav ? row.accumulated_nav : row.unit_nav)
+      performanceNav: Number(row.unit_nav)
     })).filter(row => row.performanceNav > 0)
   };
 }
@@ -235,7 +254,7 @@ export default function App() {
             <PerformanceMetric label="最大回撤" value={activeAnalysis.metrics.maxDrawdown} inverse/>
             <PerformanceMetric label="年化波动率" value={activeAnalysis.metrics.annualizedVolatility} neutralValue/>
           </div>
-          <div className="chart-section-head"><div><h3>历史收益走势</h3><p className="muted">区间起点归一化为 100，反映区间涨跌幅，不同基金可横向比较。</p></div><div className="range-switch">{[["1M","1个月"],["3M","3个月"],["1Y","1年"],["ALL","全部"]].map(([key,label])=><button key={key} className={chartRange===key?"active":""} onClick={()=>setChartRange(key)}>{label}</button>)}</div></div>
+          <div className="chart-section-head"><div><h3>历史收益走势</h3><p className="muted">区间起点归一化为 100，反映区间涨跌幅，不同基金可横向比较；收益序列优先使用日涨幅连乘。</p></div><div className="range-switch">{[["1M","1个月"],["3M","3个月"],["1Y","1年"],["ALL","全部"]].map(([key,label])=><button key={key} className={chartRange===key?"active":""} onClick={()=>setChartRange(key)}>{label}</button>)}</div></div>
           <div className="chart"><ResponsiveContainer width="100%" height="100%"><LineChart data={chartData}><CartesianGrid strokeDasharray="3 3" stroke="#263247"/><XAxis dataKey="date" tick={{fill:"#8d9bb1",fontSize:11}} minTickGap={35}/><YAxis tick={{fill:"#8d9bb1",fontSize:11}} domain={["auto","auto"]}/><Tooltip contentStyle={{background:"#101a2b",border:"1px solid #263247",borderRadius:12}} formatter={value=>[`${Number(value).toFixed(2)}`,"区间指数"]}/><Line type="monotone" dataKey="indexedNav" name="区间指数" stroke="#75d6b0" dot={false} strokeWidth={2}/></LineChart></ResponsiveContainer></div>
           <div className="data-footnote">数据区间：{activeAnalysis.metrics.firstDate} 至 {activeAnalysis.metrics.latestDate} · {activeAnalysis.metrics.count.toLocaleString("zh-CN")} 个有效净值点。年化收益按实际日历天数折算；年化波动率按每日收益率标准差 × √250 估算。基金净值表现不等于个人持仓收益。</div>
         </> : <p className="muted">暂时没有足够的净值数据用于计算。</p>}
