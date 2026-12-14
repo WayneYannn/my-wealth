@@ -12,6 +12,19 @@ PAGE_SIZE = 20
 UPSERT_BATCH_SIZE = 500
 
 
+def optional_float(value):
+    """Parse optional API numbers; Eastmoney may use em dashes for missing values."""
+    if value is None:
+        return None
+    text_value = str(value).strip().replace(",", "")
+    if not text_value or text_value in {"-", "—", "--", "暂无"}:
+        return None
+    try:
+        return float(text_value)
+    except (TypeError, ValueError):
+        return None
+
+
 def fetch(code):
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -82,8 +95,8 @@ def fetch(code):
                         "fund_code": code,
                         "nav_date": datetime.strptime(date, "%Y-%m-%d").date().isoformat(),
                         "unit_nav": float(nav),
-                        "accumulated_nav": float(item["LJJZ"]) if item.get("LJJZ") else None,
-                        "daily_return": float(item["JZZZL"]) if item.get("JZZZL") else None,
+                        "accumulated_nav": optional_float(item.get("LJJZ")),
+                        "daily_return": optional_float(item.get("JZZZL")),
                         "source": "eastmoney",
                     })
                 except (ValueError, TypeError):
