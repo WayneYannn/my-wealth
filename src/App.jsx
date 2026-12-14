@@ -30,10 +30,9 @@ const shiftMonth = (value, months) => {
 const daysBetween = (a, b) => (dateUTC(b) - dateUTC(a)) / 86400000;
 
 function getPerformanceSeries(rows) {
-  // Eastmoney JZZZL is a percentage value (for example, 0.12 means 0.12%).
-  // Compound daily returns to build a reinvested-return index. Do not divide
-  // accumulated NAV values: accumulated NAV adds historical cash distributions
-  // to unit NAV and its ratio is not a valid percentage return.
+  // Eastmoney JZZZL is expressed in percentage points: 0.12 means +0.12%.
+  // Compound each reported daily change. Never divide accumulated NAV values:
+  // accumulated NAV includes past cash distributions and is not a return index.
   const hasCompleteDailyReturns = rows.length > 1 &&
     rows.slice(1).every(row => row.daily_return != null && Number.isFinite(Number(row.daily_return)));
   if (hasCompleteDailyReturns) {
@@ -43,19 +42,17 @@ function getPerformanceSeries(rows) {
       return { ...row, performanceNav: index };
     });
     return {
-      basis: "日涨幅连乘口径（东方财富历史日增长率；分红影响按来源日涨幅处理）",
-      values
+      basis: "计算口径：将每日涨跌幅逐日连乘；不直接用累计净值计算收益。",
+      values,
+      complete: true
     };
   }
 
-  // If the source's daily-return series is incomplete, avoid pretending that
-  // accumulated NAV is a total-return index. Fall back to unit NAV and label it.
+  // Do not silently substitute a different method when daily-return data is missing.
   return {
-    basis: "单位净值口径（部分日涨幅缺失，分红影响可能未完整反映）",
-    values: rows.map(row => ({
-      ...row,
-      performanceNav: Number(row.unit_nav)
-    })).filter(row => row.performanceNav > 0)
+    basis: "数据不完整：部分交易日缺少日涨跌幅，暂不展示区间收益。",
+    values: [],
+    complete: false
   };
 }
 
@@ -97,11 +94,6 @@ function analyzeFund(rows) {
     }
   }
   const avg = dailyReturns.length ? dailyReturns.reduce((a, b) => a + b, 0) / dailyReturns.length : 0;
-  const variance = dailyReturns.length > 1
-    ? dailyReturns.reduce((sum, value) => sum + (value - avg) ** 2, 0) / (dailyReturns.length - 1)
-    : null;
-  const annualizedVolatility = variance == null ? null : Math.sqrt(variance) * Math.sqrt(250);
-
   return {
     basis,
     values,
@@ -113,7 +105,6 @@ function analyzeFund(rows) {
       totalReturn,
       annualized,
       maxDrawdown,
-      annualizedVolatility,
       latestDate: lastDate,
       firstDate: first.nav_date,
       latestUnitNav: Number(latest.unit_nav),
@@ -242,7 +233,7 @@ export default function App() {
     {tab==="funds" && <section className="fund-analysis">
       <div className="fund-grid">{latestNavs.map(f=><article className="fund-card" key={f.code}><div className="fund-head"><span className="fund-symbol">{f.code}</span><span className="pill">净值跟踪</span></div><h3>{f.name}</h3><div className="fund-value">{f.latest ? Number(f.latest.unit_nav).toFixed(4) : "等待数据"}</div><p className="muted">{f.latest ? `最新净值日期：${f.latest.nav_date}` : "历史净值尚未导入"}</p><div className="fund-foot"><span>历史数据点</span><b>{f.rows.length.toLocaleString("zh-CN")}</b></div><div className="fund-card-return"><span>近一月</span><b className={f.analysis.metrics?.month >= 0 ? "positive" : "negative"}>{percent(f.analysis.metrics?.month)}</b></div><button className={selectedFund===f.code?"fund-select selected":"fund-select"} onClick={()=>setSelectedFund(f.code)}>{selectedFund===f.code?"正在查看":"查看详细分析"}</button></article>)}</div>
       {activeFund && <section className="panel fund-detail">
-        <div className="panel-head"><div><p className="eyebrow">FUND PERFORMANCE</p><h2>{activeFund.name} · {activeFund.code}</h2><p className="muted">{activeAnalysis?.basis || "暂无净值数据"}；统计截止 {activeAnalysis?.metrics?.latestDate || "—"}</p></div><button className="ghost" onClick={loadData} disabled={busy}><RefreshCw size={15}/> {busy?"读取中":"刷新数据"}</button></div>
+        <div className="panel-head"><div><p className="eyebrow">FUND PERFORMANCE</p><h2>{activeFund.name} · {activeFund.code}</h2><p className="muted">{activeAnalysis?.basis || "暂无净值数据"} 统计截止：{activeAnalysis?.metrics?.latestDate || "—"}</p></div><button className="ghost" onClick={loadData} disabled={busy}><RefreshCw size={15}/> {busy?"读取中":"刷新数据"}</button></div>
         {activeAnalysis?.metrics ? <>
           <div className="performance-grid">
             <PerformanceMetric label="近一周" value={activeAnalysis.metrics.week}/>
@@ -250,14 +241,13 @@ export default function App() {
             <PerformanceMetric label="年初至今" value={activeAnalysis.metrics.ytd}/>
             <PerformanceMetric label="近一年" value={activeAnalysis.metrics.year}/>
             <PerformanceMetric label="数据区间累计" value={activeAnalysis.metrics.totalReturn}/>
-            <PerformanceMetric label="年化收益率" value={activeAnalysis.metrics.annualized}/>
+            <PerformanceMetric label="年化收益（参考）" value={activeAnalysis.metrics.annualized}/>
             <PerformanceMetric label="最大回撤" value={activeAnalysis.metrics.maxDrawdown} inverse/>
-            <PerformanceMetric label="年化波动率" value={activeAnalysis.metrics.annualizedVolatility} neutralValue/>
           </div>
-          <div className="chart-section-head"><div><h3>历史收益走势</h3><p className="muted">区间起点归一化为 100，反映区间涨跌幅，不同基金可横向比较；收益序列优先使用日涨幅连乘。</p></div><div className="range-switch">{[["1M","1个月"],["3M","3个月"],["1Y","1年"],["ALL","全部"]].map(([key,label])=><button key={key} className={chartRange===key?"active":""} onClick={()=>setChartRange(key)}>{label}</button>)}</div></div>
+          <div className="chart-section-head"><div><h3>历史收益走势</h3><p className="muted">图表从所选区间的起点 100 开始，展示之后实际涨跌；不是基金净值金额。</p></div><div className="range-switch">{[["1M","1个月"],["3M","3个月"],["1Y","1年"],["ALL","全部"]].map(([key,label])=><button key={key} className={chartRange===key?"active":""} onClick={()=>setChartRange(key)}>{label}</button>)}</div></div>
           <div className="chart"><ResponsiveContainer width="100%" height="100%"><LineChart data={chartData}><CartesianGrid strokeDasharray="3 3" stroke="#263247"/><XAxis dataKey="date" tick={{fill:"#8d9bb1",fontSize:11}} minTickGap={35}/><YAxis tick={{fill:"#8d9bb1",fontSize:11}} domain={["auto","auto"]}/><Tooltip contentStyle={{background:"#101a2b",border:"1px solid #263247",borderRadius:12}} formatter={value=>[`${Number(value).toFixed(2)}`,"区间指数"]}/><Line type="monotone" dataKey="indexedNav" name="区间指数" stroke="#75d6b0" dot={false} strokeWidth={2}/></LineChart></ResponsiveContainer></div>
-          <div className="data-footnote">数据区间：{activeAnalysis.metrics.firstDate} 至 {activeAnalysis.metrics.latestDate} · {activeAnalysis.metrics.count.toLocaleString("zh-CN")} 个有效净值点。年化收益按实际日历天数折算；年化波动率按每日收益率标准差 × √250 估算。基金净值表现不等于个人持仓收益。</div>
-        </> : <p className="muted">暂时没有足够的净值数据用于计算。</p>}
+          <div className="data-footnote">数据区间：{activeAnalysis.metrics.firstDate} 至 {activeAnalysis.metrics.latestDate}，共 {activeAnalysis.metrics.count.toLocaleString("zh-CN")} 个交易日净值记录。近一周、近一月和近一年均以截止日前对应日期为参照，取当日或之前最近一个有净值的交易日作为起点，再把之后每日涨跌幅连续相乘。年化收益只是把整个数据区间的收益折算成年化后的参考数字，不代表实际每年都能获得这个收益。以上是基金本身的表现，不是你的个人账户收益；个人实际赚亏还需结合买入卖出、持有份额、费用和分红记录计算。</div>
+        </> : <div className="method-note"><p>{activeAnalysis?.basis || "暂时没有足够的净值数据用于计算。"}</p><p>为避免用不完整数据得出误导性结果，当前暂不计算收益。请稍后刷新数据。</p></div>}
       </section>}
     </section>}
     <footer>My Wealth · 个人使用 · 数据仅供记录与分析，不构成投资建议</footer>
