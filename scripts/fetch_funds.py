@@ -127,7 +127,13 @@ def main():
     url, key = os.environ["SUPABASE_URL"], os.environ["SUPABASE_SERVICE_ROLE_KEY"]
     db = create_client(url, key)
 
-    for code in CODES:
+    watchlist = db.table("fund_watchlist").select("fund_code").execute().data or []
+    codes = sorted({row["fund_code"] for row in watchlist if row.get("fund_code")})
+    if not codes:
+        codes = CODES  # Bootstrap the original three funds before the first user login.
+    print(f"Updating NAV for {len(codes)} unique funds: {', '.join(codes)}")
+
+    for code in codes:
         data = fetch(code)
         for start in range(0, len(data), UPSERT_BATCH_SIZE):
             batch = data[start:start + UPSERT_BATCH_SIZE]
