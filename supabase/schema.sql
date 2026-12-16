@@ -65,6 +65,14 @@ drop policy if exists "users manage own investment actions" on public.investment
 create policy "users manage own investment actions" on public.investment_actions
 for all to authenticated using (auth.uid() = user_id) with check (auth.uid() = user_id);
 
+
+-- Explicit table privileges are required in addition to RLS policies.
+grant usage on schema public to authenticated;
+grant select, insert, update, delete on public.fund_watchlist to authenticated;
+grant select, insert, update, delete on public.investment_actions to authenticated;
+grant select on public.fund_navs to authenticated;
+grant select, insert, update, delete on public.savings_snapshots to authenticated;
+
 create index if not exists savings_user_month_idx on public.savings_snapshots(user_id, month desc);
 create index if not exists fund_nav_code_date_idx on public.fund_navs(fund_code, nav_date desc);
 create index if not exists fund_watchlist_user_idx on public.fund_watchlist(user_id, created_at);
