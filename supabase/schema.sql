@@ -68,6 +68,10 @@ for all to authenticated using (auth.uid() = user_id) with check (auth.uid() = u
 
 -- Explicit table privileges are required in addition to RLS policies.
 grant usage on schema public to authenticated;
+-- The scheduled NAV importer uses the service_role key.
+grant usage on schema public to service_role;
+grant select on public.fund_watchlist to service_role;
+grant select, insert, update on public.fund_navs to service_role;
 grant select, insert, update, delete on public.fund_watchlist to authenticated;
 grant select, insert, update, delete on public.investment_actions to authenticated;
 grant select on public.fund_navs to authenticated;
